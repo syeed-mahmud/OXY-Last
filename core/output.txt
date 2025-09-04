@@ -1,0 +1,289 @@
+from typing import List, Dict, Any, Optional
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import PromptTemplate
+from langchain.chains.llm import LLMChain
+
+from config import settings
+from utils.logger import log
+
+class LLMManager:
+    """Manages LangChain LLM instances for OpenRouter integration."""
+
+    def __init__(self):
+        """Initialize the LLM manager with two OpenRouter instances."""
+        self.model_1 = None  # For analyzing prompts and tool selection
+        self.model_2 = None  # For generating final responses
+        self._initialize_models()
+
+        log.info("Initialized LLM manager with OpenRouter models")
+
+    def _initialize_models(self):
+        """Initialize the two OpenRouter model instances."""
+        try:
+            # Model 1: For analyzing user prompts and determining tool calls
+            self.model_1 = ChatOpenAI(
+                api_key=settings.OPENROUTER_API_KEY,
+                base_url=settings.OPENROUTER_BASE_URL,
+                model=settings.OPENROUTER_MODEL_1,
+                temperature=0.1,
+                max_tokens=settings.MAX_TOKENS,
+                default_headers={
+                    "HTTP-Referer": settings.OPENROUTER_SITE_URL,
+                    "X-Title": settings.OPENROUTER_SITE_NAME,
+                }
+            )
+
+            # Model 2: For generating final responses
+            self.model_2 = ChatOpenAI(
+                api_key=settings.OPENROUTER_API_KEY,
+                base_url=settings.OPENROUTER_BASE_URL,
+                model=settings.OPENROUTER_MODEL_2,
+                temperature=0.3,
+                max_tokens=settings.MAX_TOKENS,
+                default_headers={
+                    "HTTP-Referer": settings.OPENROUTER_SITE_URL,
+                    "X-Title": settings.OPENROUTER_SITE_NAME,
+                }
+            )
+
+            log.info(f"Initialized Model 1: {settings.OPENROUTER_MODEL_1}")
+            log.info(f"Initialized Model 2: {settings.OPENROUTER_MODEL_2}")
+
+        except Exception as e:
+            log.error(f"Error initializing OpenRouter models: {e}")
+            raise
+
+    def analyze_user_prompt(self, user_message: str, available_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Use Model 1 to analyze user prompt and determine which tools to call.
+        
+        Args:
+            user_message: The user's message
+            available_tools: List of available tools with descriptions
+            
+        Returns:
+            List of tool calls to execute
+        """
+        try:
+            # Create prompt template for tool selection
+            tool_descriptions = "\n".join([
+                f"- {tool['name']}: {tool['description']}" 
+                for tool in available_tools
+            ])
+
+            template = """You are an AI assistant that analyzes user queries and determines which tools to call.
+
+Available tools:
+{tools}
+
+User message: {user_message}
+
+Based on the user's message, determine which tools should be called. Consider:
+1. If the user is asking about documents/knowledge base, use vector_retrieval
+2. If the user is asking for current/recent information, use web_search
+3. If both types of information might be relevant, use both tools
+
+Return a JSON array of tool calls with the following format:
+[
+  {{
+    "tool_name": "vector_retrieval",
+    "parameters": {{
+      "query": "user's query",
+      "top_k": 5
+    }}
+  }},
+  {{
+    "tool_name": "web_search", 
+    "parameters": {{
+      "query": "user's query",
+      "max_results": 2
+    }}
+  }}
+]
+
+If no tools are needed, return an empty array [].
+
+Tool calls:"""
+
+            prompt = PromptTemplate(
+                template=template,
+                input_variables=["tools", "user_message"]
+            )
+            
+            # Create LLM chain
+            chain = LLMChain(prompt=prompt, llm=self.model_1)
+            
+            # Execute the chain
+            result = chain.run({
+                "tools": tool_descriptions,
+                "user_message": user_message
+            })
+
+            # Parse the result (simplified for now)
+            log.info(f"Model 1 response: {result}")
+            
+            # For now, use fallback tool selection
+            return self._fallback_tool_selection(user_message)
+                
+        except Exception as e:
+            log.error(f"Error in Model 1 analysis: {e}")
+            return self._fallback_tool_selection(user_message)
+
+    def generate_final_response(self, user_message: str, tool_results: List[Dict[str, Any]]) -> str:
+        """
+        Use Model 2 to generate final response based on tool results.
+        
+        Args:
+            user_message: The original user message
+            tool_results: Results from tool executions
+            
+        Returns:
+            Final response to the user
+        """
+        try:
+            # Format tool results for the prompt
+            tool_results_text = ""
+            for result in tool_results:
+                tool_name = result.get("tool", "unknown")
+                results = result.get("results", [])
+                
+                tool_results_text += f"\n\n{tool_name.upper()} RESULTS:\n"
+                if results:
+                    for i, item in enumerate(results[:3], 1):  # Limit to 3 results per tool
+                        if tool_name == "vector_retrieval":
+                            content = item.get("document", "")[:300]
+                            tool_results_text += f"{i}. {content}...\n"
+                        elif tool_name == "web_search":
+                            title = item.get("title", "")
+                            content = item.get("content", "")[:200]
+                            tool_results_text += f"{i}. {title}: {content}...\n"
+                else:
+                    tool_results_text += "No results found.\n"
+
+            template = """You are an AI assistant that provides helpful responses based on retrieved information.
+
+User's question: {user_message}
+
+Retrieved information:{tool_results}
+
+Based on the retrieved information, provide a comprehensive and helpful response to the user's question. 
+If the information is relevant, use it to answer the question. If not enough information is available, 
+acknowledge this and suggest what additional information might be helpful.
+
+Your response should be:
+1. Direct and relevant to the user's question
+2. Based on the retrieved information when available
+3. Professional and helpful in tone
+4. Concise but comprehensive
+
+Response:"""
+
+            prompt = PromptTemplate(
+                template=template,
+                input_variables=["user_message", "tool_results"]
+            )
+            
+            # Create LLM chain
+            chain = LLMChain(prompt=prompt, llm=self.model_2)
+            
+            # Execute the chain
+            response = chain.run({
+                "user_message": user_message,
+                "tool_results": tool_results_text
+            })
+            
+            log.info("Model 2 generated final response")
+            return response.strip()
+            
+        except Exception as e:
+            log.error(f"Error in Model 2 response generation: {e}")
+            return self._fallback_response_generation(user_message, tool_results)
+
+    def _fallback_tool_selection(self, user_message: str) -> List[Dict[str, Any]]:
+        """Fallback tool selection using simple heuristics."""
+        tool_calls = []
+        
+        # Check if user is asking for document/knowledge base information
+        doc_keywords = ["document", "file", "knowledge", "database", "stored", "saved"]
+        if any(keyword in user_message.lower() for keyword in doc_keywords):
+            tool_calls.append({
+                "tool_name": "vector_retrieval",
+                "parameters": {
+                    "query": user_message,
+                    "top_k": 5
+                }
+            })
+
+        # Check if user is asking for current/recent information
+        current_keywords = ["current", "latest", "recent", "news", "today", "now", "web", "internet"]
+        if any(keyword in user_message.lower() for keyword in current_keywords):
+            tool_calls.append({
+                "tool_name": "web_search",
+                "parameters": {
+                    "query": user_message,
+                    "max_results": 2
+                }
+            })
+        
+        # If no specific tools identified, try both
+        if not tool_calls:
+            tool_calls.append({
+                "tool_name": "vector_retrieval",
+                "parameters": {
+                    "query": user_message,
+                    "top_k": 3
+                }
+            })
+            tool_calls.append({
+                "tool_name": "web_search",
+                "parameters": {
+                    "query": user_message,
+                    "max_results": 1
+                }
+            })
+        
+        return tool_calls
+
+    def _fallback_response_generation(self, user_message: str, tool_results: List[Dict[str, Any]]) -> str:
+        """Fallback response generation using simple formatting."""
+        response_parts = []
+        
+        # Process vector retrieval results
+        vector_results = [r for r in tool_results if r.get("tool") == "vector_retrieval"]
+        if vector_results and vector_results[0].get("results"):
+            response_parts.append("Based on the knowledge base:")
+            for i, result in enumerate(vector_results[0]["results"][:2], 1):
+                content = result.get("document", "")[:200]
+                response_parts.append(f"{i}. {content}...")
+        
+        # Process web search results
+        web_results = [r for r in tool_results if r.get("tool") == "web_search"]
+        if web_results and web_results[0].get("results"):
+            response_parts.append("\nFrom web search:")
+            for i, result in enumerate(web_results[0]["results"], 1):
+                title = result.get("title", "")
+                content = result.get("content", "")[:150]
+                response_parts.append(f"{i}. {title}: {content}...")
+        
+        # If no results found
+        if not response_parts:
+            response_parts.append("I couldn't find specific information for your query. Please try rephrasing or ask about a different topic.")
+        
+        return "\n".join(response_parts)
+
+    def get_model_info(self) -> Dict[str, Any]:
+        """Get information about the configured models."""
+        return {
+            "model_1": {
+                "name": settings.OPENROUTER_MODEL_1,
+                "purpose": "Analyzing prompts and tool selection",
+                "temperature": 0.1
+            },
+            "model_2": {
+                "name": settings.OPENROUTER_MODEL_2,
+                "purpose": "Generating final responses",
+                "temperature": 0.3
+            },
+            "api_key_configured": bool(settings.OPENROUTER_API_KEY),
+            "base_url": settings.OPENROUTER_BASE_URL
+        }
